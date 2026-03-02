@@ -1,0 +1,28 @@
+{
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "functions": {
+    "api/fvp.js": {
+      "maxDuration": 10
+    },
+    "api/generate-voice.js": {
+      "maxDuration": 300
+    },
+    "api/voice.js": {
+      "maxDuration": 10
+    },
+    "api/lunarcrush.js": {
+      "maxDuration": 60
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/generate-voice",
+      "schedule": "0 * * * *"
+    },
+    {
+      "path": "/api/lunarcrush",
+      "schedule": "*/10 * * * *"
+    }
+  ]
+}
