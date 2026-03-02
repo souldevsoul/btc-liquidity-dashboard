@@ -10,12 +10,14 @@ var COIN_MAP = {
   fart: 'fartcoin'
 };
 
-var METRIC_KEYS = [
-  'galaxy_score', 'alt_rank', 'sentiment', 'social_dominance',
-  'interactions', 'posts_active', 'contributors_active',
-  'percent_change_24h', 'percent_change_7d',
-  'market_cap', 'volume_24h', 'close'
-];
+var PLATFORM_MAP = {
+  'tweet': 'x',
+  'reddit-post': 'reddit',
+  'youtube-video': 'youtube',
+  'tiktok-video': 'tiktok',
+  'instagram-post': 'instagram',
+  'news': 'news'
+};
 
 function sleep(ms) {
   return new Promise(function(resolve) { setTimeout(resolve, ms); });
@@ -29,103 +31,111 @@ async function ensureTable() {
   )`;
 }
 
-function extractMetrics(raw) {
-  var data = raw && raw.data ? raw.data : raw;
-  if (!data || typeof data !== 'object') return null;
+async function apiFetch(path) {
+  var apiKey = process.env.LUNARCRUSH_API_KEY;
+  var url = 'https://lunarcrush.com/api4/public/' + path;
+  var response = await fetch(url, {
+    headers: { 'Authorization': 'Bearer ' + apiKey }
+  });
+  if (!response.ok) {
+    throw new Error('LunarCrush ' + response.status + ' for ' + path);
+  }
+  return response.json();
+}
+
+// Primary: coins time-series has galaxy_score, alt_rank, sentiment,
+// social_dominance, interactions, posts_active, contributors_active,
+// market_cap, volume_24h, close — all in one endpoint
+async function fetchCoinTimeSeries(slug) {
+  var json = await apiFetch('coins/' + slug + '/time-series/v2?bucket=day&interval=1w');
+  var entries = json.data;
+  if (!entries || !entries.length) {
+    throw new Error('No time-series data for ' + slug);
+  }
+
+  var latest = entries[entries.length - 1];
+
+  // Compute percent changes from price history
+  var prevDay = entries.length >= 2 ? entries[entries.length - 2] : null;
+  var weekAgo = entries[0];
+
+  var pct24h = (prevDay && prevDay.close) ? ((latest.close - prevDay.close) / prevDay.close * 100) : null;
+  var pct7d = (weekAgo && weekAgo.close) ? ((latest.close - weekAgo.close) / weekAgo.close * 100) : null;
 
   var metrics = {};
-  METRIC_KEYS.forEach(function(k) {
-    if (data[k] !== undefined && data[k] !== null) {
-      metrics[k] = data[k];
-    }
-  });
 
-  // Map 'close' to 'price' for frontend clarity
-  if (metrics.close !== undefined) {
-    metrics.price = metrics.close;
-  }
+  // Social metrics
+  if (latest.galaxy_score != null) metrics.galaxy_score = latest.galaxy_score;
+  if (latest.alt_rank != null) metrics.alt_rank = latest.alt_rank;
+  if (latest.sentiment != null) metrics.sentiment = latest.sentiment;
+  if (latest.social_dominance != null) metrics.social_dominance = latest.social_dominance;
+  if (latest.interactions != null) metrics.interactions = latest.interactions;
+  if (latest.posts_active != null) metrics.posts_active = latest.posts_active;
+  if (latest.contributors_active != null) metrics.contributors_active = latest.contributors_active;
 
-  // Extract top posts (first 5) if available
-  if (data.top_posts && Array.isArray(data.top_posts)) {
-    metrics.top_posts = data.top_posts.slice(0, 5);
-  } else if (data.posts && Array.isArray(data.posts)) {
-    metrics.top_posts = data.posts.slice(0, 5);
+  // Market metrics
+  if (latest.market_cap != null) metrics.market_cap = latest.market_cap;
+  if (latest.volume_24h != null) metrics.volume_24h = latest.volume_24h;
+  if (latest.close != null) {
+    metrics.close = latest.close;
+    metrics.price = latest.close;
   }
-
-  // Extract AI summary if available
-  if (data.ai_summary) {
-    metrics.ai_summary = data.ai_summary;
-  }
+  if (pct24h != null) metrics.percent_change_24h = Math.round(pct24h * 100) / 100;
+  if (pct7d != null) metrics.percent_change_7d = Math.round(pct7d * 100) / 100;
 
   return metrics;
 }
 
-function extractMetricsFromText(text) {
-  // Fallback: regex parsing if API returns markdown/text instead of JSON
+// Fallback: topic endpoint for coins not in the coins database (e.g. fartcoin)
+// Maps: interactions_24h->interactions, num_contributors->contributors_active,
+//        num_posts->posts_active, topic_rank->alt_rank,
+//        types_sentiment (dict) -> sentiment (weighted avg)
+async function fetchTopicFallback(slug) {
+  var json = await apiFetch('topic/' + slug + '/v1');
+  var data = json.data || json;
+  if (!data || typeof data !== 'object') return null;
+
   var metrics = {};
-  var patterns = {
-    galaxy_score: /galaxy.?score[:\s]+(\d+(?:\.\d+)?)/i,
-    alt_rank: /alt.?rank[:\s]+(\d+)/i,
-    sentiment: /sentiment[:\s]+(\d+(?:\.\d+)?)/i,
-    social_dominance: /social.?dominance[:\s]+(\d+(?:\.\d+)?)/i,
-    interactions: /interactions[:\s]+([\d,]+)/i,
-    posts_active: /posts?.?active[:\s]+([\d,]+)/i,
-    contributors_active: /contributors?.?active[:\s]+([\d,]+)/i,
-    percent_change_24h: /(?:24h|percent.?change.?24)[:\s]+([+-]?\d+(?:\.\d+)?)/i,
-    percent_change_7d: /(?:7d|percent.?change.?7)[:\s]+([+-]?\d+(?:\.\d+)?)/i,
-    market_cap: /market.?cap[:\s]+\$?([\d,.]+[BMK]?)/i,
-    volume_24h: /volume.?24h?[:\s]+\$?([\d,.]+[BMK]?)/i,
-    close: /(?:price|close)[:\s]+\$?([\d,.]+)/i
-  };
 
-  Object.keys(patterns).forEach(function(key) {
-    var match = text.match(patterns[key]);
-    if (match) {
-      var val = match[1].replace(/,/g, '');
-      metrics[key] = parseFloat(val) || val;
+  if (data.interactions_24h != null) metrics.interactions = data.interactions_24h;
+  if (data.num_contributors != null) metrics.contributors_active = data.num_contributors;
+  if (data.num_posts != null) metrics.posts_active = data.num_posts;
+  if (data.topic_rank != null) metrics.alt_rank = data.topic_rank;
+
+  // Compute weighted average sentiment from per-platform data
+  if (data.types_sentiment && typeof data.types_sentiment === 'object') {
+    var vals = Object.values(data.types_sentiment);
+    if (vals.length > 0) {
+      var sum = 0;
+      for (var i = 0; i < vals.length; i++) sum += vals[i];
+      metrics.sentiment = Math.round(sum / vals.length);
     }
-  });
-
-  if (metrics.close !== undefined) {
-    metrics.price = metrics.close;
   }
 
   return Object.keys(metrics).length > 0 ? metrics : null;
 }
 
-async function fetchCoin(coinKey, topic) {
-  var apiKey = process.env.LUNARCRUSH_API_KEY;
-  var url = 'https://lunarcrush.com/api4/public/topic/' + topic + '/v1';
+// Fetch top social posts from the topic posts endpoint
+async function fetchTopPosts(slug) {
+  try {
+    var json = await apiFetch('topic/' + slug + '/posts/v1');
+    var posts = json.data;
+    if (!posts || !Array.isArray(posts) || posts.length === 0) return [];
 
-  var response = await fetch(url, {
-    headers: {
-      'Authorization': 'Bearer ' + apiKey
-    }
-  });
-
-  if (!response.ok) {
-    throw new Error('LunarCrush ' + response.status + ' for ' + topic);
+    return posts.slice(0, 5).map(function(p) {
+      return {
+        text: p.post_title || (p.post_description ? p.post_description.substring(0, 200) : ''),
+        platform: PLATFORM_MAP[p.post_type] || p.post_type,
+        creator: p.creator_display_name || p.creator_name || '',
+        followers: p.creator_followers || 0,
+        engagements: p.interactions_24h || p.interactions_total || 0,
+        url: p.post_link || ''
+      };
+    });
+  } catch (e) {
+    console.error('Failed to fetch posts for ' + slug + ':', e.message);
+    return [];
   }
-
-  var contentType = response.headers.get('content-type') || '';
-  var body = await response.text();
-
-  // Try JSON parse first
-  if (contentType.indexOf('application/json') > -1 || body.trim().charAt(0) === '{') {
-    try {
-      var json = JSON.parse(body);
-      var metrics = extractMetrics(json);
-      if (metrics && Object.keys(metrics).length > 0) return metrics;
-    } catch (e) {
-      // Fall through to text parsing
-    }
-  }
-
-  // Fallback: regex extraction from text/markdown response
-  var textMetrics = extractMetricsFromText(body);
-  if (textMetrics) return textMetrics;
-
-  throw new Error('Could not extract metrics for ' + topic);
 }
 
 async function handleCron(res) {
@@ -134,24 +144,58 @@ async function handleCron(res) {
   var results = {};
   var coinKeys = Object.keys(COIN_MAP);
 
+  // Phase 1: Fetch metrics for all coins (5 API calls)
+  var metricsMap = {};
   for (var i = 0; i < coinKeys.length; i++) {
-    var coinKey = coinKeys[i];
-    var topic = COIN_MAP[coinKey];
+    var ck = coinKeys[i];
+    var slug = COIN_MAP[ck];
 
     try {
-      var metrics = await fetchCoin(coinKey, topic);
-      await sql`INSERT INTO lunarcrush_cache (coin_key, data, updated_at)
-        VALUES (${coinKey}, ${JSON.stringify(metrics)}::jsonb, NOW())
-        ON CONFLICT (coin_key) DO UPDATE SET data = ${JSON.stringify(metrics)}::jsonb, updated_at = NOW()`;
-      results[coinKey] = 'ok';
+      metricsMap[ck] = await fetchCoinTimeSeries(slug);
+      results[ck] = 'ok';
     } catch (e) {
-      console.error('LunarCrush fetch error for ' + coinKey + ':', e.message);
-      results[coinKey] = 'error: ' + e.message;
+      console.log('Time-series failed for ' + ck + ':', e.message);
+      try {
+        var fallback = await fetchTopicFallback(slug);
+        if (fallback) {
+          metricsMap[ck] = fallback;
+          results[ck] = 'ok (topic fallback)';
+        } else {
+          results[ck] = 'error: no data from fallback';
+        }
+      } catch (e2) {
+        console.error('All fetches failed for ' + ck + ':', e2.message);
+        results[ck] = 'error: ' + e.message;
+      }
     }
 
-    // Stagger requests 1.5s apart to stay within 10 req/min rate limit
-    if (i < coinKeys.length - 1) {
-      await sleep(1500);
+    if (i < coinKeys.length - 1) await sleep(2000);
+  }
+
+  // Phase 2: Fetch top posts for all coins (5 more API calls)
+  for (var i = 0; i < coinKeys.length; i++) {
+    var ck = coinKeys[i];
+    if (!metricsMap[ck]) continue;
+
+    var posts = await fetchTopPosts(COIN_MAP[ck]);
+    if (posts.length > 0) metricsMap[ck].top_posts = posts;
+
+    if (i < coinKeys.length - 1) await sleep(2000);
+  }
+
+  // Phase 3: Store all data in DB
+  for (var i = 0; i < coinKeys.length; i++) {
+    var ck = coinKeys[i];
+    if (!metricsMap[ck]) continue;
+
+    try {
+      var data = JSON.stringify(metricsMap[ck]);
+      await sql`INSERT INTO lunarcrush_cache (coin_key, data, updated_at)
+        VALUES (${ck}, ${data}::jsonb, NOW())
+        ON CONFLICT (coin_key) DO UPDATE SET data = ${data}::jsonb, updated_at = NOW()`;
+    } catch (e) {
+      console.error('DB store error for ' + ck + ':', e.message);
+      results[ck] = 'db error: ' + e.message;
     }
   }
 
